@@ -192,7 +192,7 @@ def _orange_on_element(element, rules, soup):
 
 
 def extract_features(soup, base_url=''):
-    # Locate the FEATURES heading and inspect only feature labels after it.
+    # Locate the FEATURES heading, then inspect only its nearby feature list.
     heading = None
     for node in soup.find_all(string=re.compile(r'^\\s*FEATURES\\s*$', re.I)):
         heading = node
@@ -201,17 +201,29 @@ def extract_features(soup, base_url=''):
         return ''
 
     rules = _load_css_rules(soup, base_url)
-    # BeForward feature labels are a fixed vocabulary. Only keep labels whose
-    # actual rendered element is orange; do not return the entire feature list.
     found = []
-    search_root = heading.parent
-    nodes = search_root.find_all_next(['li', 'a', 'span', 'div', 'p'], limit=300)
-    for node in nodes:
+
+    # Most BeForward layouts place feature labels in list items shortly after
+    # the FEATURES heading. Limit the search to nearby lists to avoid matching
+    # orange labels elsewhere on the vehicle page.
+    for ul in heading.parent.find_all_next('ul', limit=5):
+        for li in ul.find_all('li', recursive=True):
+            label = re.sub(r'\\s+', ' ', li.get_text(' ', strip=True)).strip()
+            match = next((x for x in FEATURE_LABELS if x.casefold() == label.casefold()), None)
+            if match and match not in found and _orange_on_element(li, rules, soup):
+                found.append(match)
+        if found:
+            return ' | '.join(found)
+
+    # Fallback for layouts built with div/span elements instead of <ul>.
+    # Stop at the next major heading so unrelated page sections are excluded.
+    parent = heading.parent
+    for node in parent.find_all_next(['li', 'a', 'span', 'div', 'p', 'h2', 'h3', 'h4'], limit=100):
+        if node.name in ('h2', 'h3', 'h4') and node.get_text(' ', strip=True).upper() != 'FEATURES':
+            break
         label = re.sub(r'\\s+', ' ', node.get_text(' ', strip=True)).strip()
         match = next((x for x in FEATURE_LABELS if x.casefold() == label.casefold()), None)
-        if not match or match in found:
-            continue
-        if _orange_on_element(node, rules, soup):
+        if match and match not in found and _orange_on_element(node, rules, soup):
             found.append(match)
     return ' | '.join(found)
 
