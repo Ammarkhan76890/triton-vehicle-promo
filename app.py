@@ -3,7 +3,7 @@ from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse
 from PIL import Image, ImageOps
 from io import BytesIO
-import requests, re, zipfile, base64
+import requests, re, zipfile, base64, soupsieve
 
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 150 * 1024 * 1024
@@ -118,13 +118,13 @@ def _css_declarations(text):
 def _load_css_rules(soup, base):
     """Read inline and linked CSS so orange classes are detected, not just inline styles."""
     css_texts = [tag.get_text(' ', strip=False) for tag in soup.find_all('style')]
-    for link in soup.find_all('link', rel=lambda x: x and 'stylesheet' in str(x).lower()):
+    for link in soup.find_all('link', rel=lambda x: x and 'stylesheet' in str(x).lower())[:4]:
         href = link.get('href')
         if not href:
             continue
         css_url = urljoin(base, href)
         try:
-            response = requests.get(css_url, headers=HEADERS, timeout=10)
+            response = requests.get(css_url, headers=HEADERS, timeout=4)
             if response.ok and len(response.text) < 2_000_000:
                 css_texts.append(response.text)
         except Exception:
@@ -137,6 +137,8 @@ def _load_css_rules(soup, base):
         for selectors, declarations in re.findall(r'([^{}]+)\{([^{}]*)\}', css):
             props = _css_declarations(declarations)
             if not props:
+                continue
+            if not any(is_orange(props.get(k, '')) for k in ('color', 'background', 'background-color', 'border-color')):
                 continue
             for selector in selectors.split(','):
                 selector = selector.strip()
@@ -166,7 +168,7 @@ def _orange_on_element(element, rules, soup):
             return True
         for selector, props in rules:
             try:
-                if node in soup.select(selector):
+                if soupsieve.match(selector, node):
                     styles.update(props)
             except Exception:
                 continue
@@ -182,7 +184,7 @@ def _orange_on_element(element, rules, soup):
             return True
         for selector, props in rules:
             try:
-                if node in soup.select(selector):
+                if soupsieve.match(selector, node):
                     styles.update(props)
             except Exception:
                 continue
