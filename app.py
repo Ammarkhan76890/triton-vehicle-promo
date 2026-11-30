@@ -75,30 +75,145 @@ FEATURE_LABELS = [
     'CD Player','Sun Roof','Leather Seat','Alloy Wheels','Power Steering','Power Window','A/C','ABS','Airbag','Radio','CD Changer','DVD','TV','Power Seat','Back Tire','Grill Guard','Rear Spoiler','Central Locking','Jack','Spare Tire','Wheel Spanner','Fog Lights','Back Camera','Push Start','Keyless Entry','ESC','360 Degree Camera','Body Kit','Side Airbag','Power Mirror','Side Skirts','Front Lip Spoiler','Navigation','Turbo','Power Slide Door','Non Smoker'
 ]
 
-def extract_features(soup):
-    # Read only the FEATURES section, not similarly named controls elsewhere on the page.
+def is_orange(value):
+    """Return True for common orange CSS colors (including RGB/HSL forms)."""
+    if not value:
+        return False
+    v = value.strip().lower()
+    if any(name in v for name in ('orange', 'darkorange', 'orangered', 'coral')):
+        return True
+    # Hex colors
+    m = re.search(r'#([0-9a-f]{3}|[0-9a-f]{6})\b', v)
+    if m:
+        h = m.group(1)
+        if len(h) == 3:
+            rgb = tuple(int(c * 2, 16) for c in h)
+        else:
+            rgb = tuple(int(h[i:i+2], 16) for i in (0, 2, 4))
+        r, g, b = rgb
+        return r >= 180 and g >= 55 and g <= 210 and b <= 100 and r > g
+    # RGB/RGBA colors
+    m = re.search(r'rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)', v)
+    if m:
+        r, g, b = (float(x) for x in m.groups())
+        return r >= 180 and 55 <= g <= 210 and b <= 100 and r > g
+    # HSL/HSLA colors: orange hue is approximately 15-45 degrees.
+    m = re.search(r'hsla?\(\s*([\d.]+)', v)
+    if m:
+        hue = float(m.group(1)) % 360
+        return 15 <= hue <= 48
+    return False
+
+
+def _css_declarations(text):
+    props = {}
+    for part in (text or '').split(';'):
+        if ':' not in part:
+            continue
+        k, v = part.split(':', 1)
+        props[k.strip().lower()] = v.strip().lower()
+    return props
+
+
+def _load_css_rules(soup, base):
+    """Read inline and linked CSS so orange classes are detected, not just inline styles."""
+    css_texts = [tag.get_text(' ', strip=False) for tag in soup.find_all('style')]
+    for link in soup.find_all('link', rel=lambda x: x and 'stylesheet' in str(x).lower()):
+        href = link.get('href')
+        if not href:
+            continue
+        css_url = urljoin(base, href)
+        try:
+            response = requests.get(css_url, headers=HEADERS, timeout=10)
+            if response.ok and len(response.text) < 2_000_000:
+                css_texts.append(response.text)
+        except Exception:
+            continue
+
+    rules = []
+    for css in css_texts:
+        css = re.sub(r'/\*.*?\*/', '', css, flags=re.S)
+        # Basic selector/declaration parsing; nested at-rules are intentionally ignored.
+        for selectors, declarations in re.findall(r'([^{}]+)\{([^{}]*)\}', css):
+            props = _css_declarations(declarations)
+            if not props:
+                continue
+            for selector in selectors.split(','):
+                selector = selector.strip()
+                if not selector or selector.startswith('@'):
+                    continue
+                rules.append((selector, props))
+    return rules
+
+
+def _orange_on_element(element, rules, soup):
+    """Check an item's own styles and the text/icon descendants for orange."""
+    candidates = [element] + list(element.find_all(True))
+    # Text color can be inherited from a small number of wrapper elements.
+    ancestors = []
+    parent = element.parent
+    for _ in range(3):
+        if not parent or getattr(parent, 'name', None) in ('body', 'html'):
+            break
+        ancestors.append(parent)
+        parent = parent.parent
+
+    for node in candidates:
+        styles = {}
+        styles.update(_css_declarations(node.get('style', '')))
+        classes = ' '.join(node.get('class', [])).lower()
+        if any(word in classes for word in ('orange', 'highlight-orange', 'feature-highlight')):
+            return True
+        for selector, props in rules:
+            try:
+                if node in soup.select(selector):
+                    styles.update(props)
+            except Exception:
+                continue
+        for prop in ('color', 'background', 'background-color', 'border-color'):
+            if is_orange(styles.get(prop, '')):
+                return True
+
+    # Color inherited from a wrapper applies to the feature text.
+    for node in ancestors:
+        styles = _css_declarations(node.get('style', ''))
+        classes = ' '.join(node.get('class', [])).lower()
+        if any(word in classes for word in ('orange', 'highlight-orange', 'feature-highlight')):
+            return True
+        for selector, props in rules:
+            try:
+                if node in soup.select(selector):
+                    styles.update(props)
+            except Exception:
+                continue
+        if is_orange(styles.get('color', '')):
+            return True
+    return False
+
+
+def extract_features(soup, base_url=''):
+    # Locate the FEATURES heading and inspect only feature labels after it.
     heading = None
-    for node in soup.find_all(string=re.compile(r'^\s*FEATURES\s*$', re.I)):
+    for node in soup.find_all(string=re.compile(r'^\\s*FEATURES\\s*$', re.I)):
         heading = node
         break
     if not heading:
         return ''
-    # The listing renders feature names in a list immediately after the FEATURES heading.
-    for ul in heading.parent.find_all_next('ul', limit=5):
-        items = []
-        for li in ul.find_all('li', recursive=True):
-            label = li.get_text(' ', strip=True)
-            label = re.sub(r'\s+', ' ', label).strip()
-            match = next((x for x in FEATURE_LABELS if x.casefold() == label.casefold()), None)
-            if match and match not in items:
-                items.append(match)
-        if items:
-            return ' | '.join(items)
-    # Fallback for layouts that use div/span rather than list items.
-    parent = heading.parent
-    section_text = ' '.join(x.get_text(' ', strip=True) for x in parent.find_all_next(['div','section'], limit=8))
-    items = [x for x in FEATURE_LABELS if re.search(r'(?<![A-Za-z0-9])' + re.escape(x) + r'(?![A-Za-z0-9])', section_text, re.I)]
-    return ' | '.join(items)
+
+    rules = _load_css_rules(soup, base_url)
+    # BeForward feature labels are a fixed vocabulary. Only keep labels whose
+    # actual rendered element is orange; do not return the entire feature list.
+    found = []
+    search_root = heading.parent
+    nodes = search_root.find_all_next(['li', 'a', 'span', 'div', 'p'], limit=300)
+    for node in nodes:
+        label = re.sub(r'\\s+', ' ', node.get_text(' ', strip=True)).strip()
+        match = next((x for x in FEATURE_LABELS if x.casefold() == label.casefold()), None)
+        if not match or match in found:
+            continue
+        if _orange_on_element(node, rules, soup):
+            found.append(match)
+    return ' | '.join(found)
 
 def scrape(url):
     raw, final=get_page(url); soup=BeautifulSoup(raw,'html.parser')
@@ -125,7 +240,7 @@ def scrape(url):
       'steering':pick(r'Steering\s*[:|]?\s*(Right|Left)'), 'seats':pick(r'Seats\s*[:|]?\s*(\d+)'),
       'doors':pick(r'Doors\s*[:|]?\s*(\d+)'), 'trans':pick(r'(?:Transmission|Trans\.)?\s*[:|]?\s*(Automatic|Manual|CVT)\b'),
       'reg':pick(r'(?:Registration\s*Year/month|Registration Year/month)\s*[:|]?\s*(20\d{2}/\d{1,2})'),
-      'features':extract_features(soup)}
+      'features':extract_features(soup, final)}
 
 @app.get('/')
 def index(): return render_template('index.html')
