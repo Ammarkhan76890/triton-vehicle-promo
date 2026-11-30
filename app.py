@@ -194,7 +194,7 @@ def _orange_on_element(element, rules, soup):
 def extract_features(soup, base_url=''):
     # Locate the FEATURES heading, then inspect only its nearby feature list.
     heading = None
-    for node in soup.find_all(string=re.compile(r'^\\s*FEATURES\\s*$', re.I)):
+    for node in soup.find_all(string=re.compile(r'^\s*FEATURES\s*$', re.I)):
         heading = node
         break
     if not heading:
@@ -208,7 +208,7 @@ def extract_features(soup, base_url=''):
     # orange labels elsewhere on the vehicle page.
     for ul in heading.parent.find_all_next('ul', limit=5):
         for li in ul.find_all('li', recursive=True):
-            label = re.sub(r'\\s+', ' ', li.get_text(' ', strip=True)).strip()
+            label = re.sub(r'\s+', ' ', li.get_text(' ', strip=True)).strip()
             match = next((x for x in FEATURE_LABELS if x.casefold() == label.casefold()), None)
             if match and match not in found and _orange_on_element(li, rules, soup):
                 found.append(match)
@@ -221,7 +221,7 @@ def extract_features(soup, base_url=''):
     for node in parent.find_all_next(['li', 'a', 'span', 'div', 'p', 'h2', 'h3', 'h4'], limit=100):
         if node.name in ('h2', 'h3', 'h4') and node.get_text(' ', strip=True).upper() != 'FEATURES':
             break
-        label = re.sub(r'\\s+', ' ', node.get_text(' ', strip=True)).strip()
+        label = re.sub(r'\s+', ' ', node.get_text(' ', strip=True)).strip()
         match = next((x for x in FEATURE_LABELS if x.casefold() == label.casefold()), None)
         if match and match not in found and _orange_on_element(node, rules, soup):
             found.append(match)
