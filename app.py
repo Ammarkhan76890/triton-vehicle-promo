@@ -1,0 +1,187 @@
+from flask import Flask, render_template, request, jsonify, send_file, Response
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin, urlparse
+from PIL import Image, ImageOps
+from io import BytesIO
+import requests, re, zipfile, base64
+
+app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 150 * 1024 * 1024
+HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36', 'Referer':'https://www.beforward.jp/'}
+TIMEOUT=30
+
+def get_page(url):
+    p=urlparse(url)
+    if p.scheme not in ('http','https') or not p.netloc: raise ValueError('Valid BeForward listing URL paste karein.')
+    if 'beforward.' not in p.netloc.lower(): raise ValueError('Sirf BeForward listing link use karein.')
+    r=requests.get(url,headers=HEADERS,timeout=TIMEOUT); r.raise_for_status()
+    return r.text, r.url
+
+def image_url(u, base):
+    if not u: return ''
+    u=urljoin(base, u.strip().replace('\\/','/'))
+    p=urlparse(u)
+    if p.scheme not in ('http','https'): return ''
+    if not re.search(r'\.(?:jpe?g|png|webp)(?:$|\?)',u,re.I): return ''
+    bad=['logo','icon','share','facebook','twitter','whatsapp','banner','flag','payment','button','sprite','avatar','arrow','loading','noimage','no-image']
+    if any(x in u.lower() for x in bad): return ''
+    return u
+
+def extract_candidates(soup, base):
+    found=[]
+    # Prioritise image elements nested in likely gallery/car-photo containers.
+    for img in soup.find_all(['img','source']):
+        attrs=[img.get('src'),img.get('data-src'),img.get('data-original'),img.get('data-lazy-src'),img.get('data-zoom-image'),img.get('data-large'),img.get('srcset')]
+        parent=img
+        context=''
+        for _ in range(4):
+            if not parent: break
+            context += ' '+str(parent.get('class',''))+' '+str(parent.get('id',''))
+            parent=parent.parent
+        priority=bool(re.search(r'gallery|slider|slide|vehicle|car.?image|main.?photo|thumb',context,re.I))
+        for val in attrs:
+            if not val: continue
+            if ' ' in val and ',' in val: val=val.split(',')[0].strip().split(' ')[0]
+            u=image_url(val,base)
+            if u: found.append((u,priority))
+    # Image URLs embedded in scripts (lazy gallery data).
+    raw=str(soup).replace('\\/','/')
+    for x in re.findall(r'https?://[^\"\'\s<>]+?\.(?:jpg|jpeg|png|webp)(?:\?[^\"\'\s<>]*)?',raw,re.I):
+        u=image_url(x,base)
+        if u: found.append((u,True))
+    # Deduplicate while keeping priority images first.
+    out=[]; seen=set()
+    for u,pri in sorted(found,key=lambda x:not x[1]):
+        if u not in seen: seen.add(u); out.append(u)
+    return out
+
+def download_image(url):
+    r=requests.get(url,headers=HEADERS,timeout=TIMEOUT); r.raise_for_status()
+    im=ImageOps.exif_transpose(Image.open(BytesIO(r.content))).convert('RGB')
+    return im
+
+def crop_reference_strip(im):
+    # Trim only a narrow bottom band so the reference-number strip is removed
+    # while preserving as much of the vehicle photo as possible.
+    w, h = im.size
+    cut = max(1, round(h * 0.07))
+    return im.crop((0, 0, w, h - cut))
+
+def jpeg_bytes(im, quality=94):
+    b=BytesIO(); im.save(b,'JPEG',quality=quality,optimize=True); return b.getvalue()
+
+
+FEATURE_LABELS = [
+    'CD Player','Sun Roof','Leather Seat','Alloy Wheels','Power Steering','Power Window','A/C','ABS','Airbag','Radio','CD Changer','DVD','TV','Power Seat','Back Tire','Grill Guard','Rear Spoiler','Central Locking','Jack','Spare Tire','Wheel Spanner','Fog Lights','Back Camera','Push Start','Keyless Entry','ESC','360 Degree Camera','Body Kit','Side Airbag','Power Mirror','Side Skirts','Front Lip Spoiler','Navigation','Turbo','Power Slide Door','Non Smoker'
+]
+
+def extract_features(soup):
+    # Read only the FEATURES section, not similarly named controls elsewhere on the page.
+    heading = None
+    for node in soup.find_all(string=re.compile(r'^\s*FEATURES\s*$', re.I)):
+        heading = node
+        break
+    if not heading:
+        return ''
+    # The listing renders feature names in a list immediately after the FEATURES heading.
+    for ul in heading.parent.find_all_next('ul', limit=5):
+        items = []
+        for li in ul.find_all('li', recursive=True):
+            label = li.get_text(' ', strip=True)
+            label = re.sub(r'\s+', ' ', label).strip()
+            match = next((x for x in FEATURE_LABELS if x.casefold() == label.casefold()), None)
+            if match and match not in items:
+                items.append(match)
+        if items:
+            return ' | '.join(items)
+    # Fallback for layouts that use div/span rather than list items.
+    parent = heading.parent
+    section_text = ' '.join(x.get_text(' ', strip=True) for x in parent.find_all_next(['div','section'], limit=8))
+    items = [x for x in FEATURE_LABELS if re.search(r'(?<![A-Za-z0-9])' + re.escape(x) + r'(?![A-Za-z0-9])', section_text, re.I)]
+    return ' | '.join(items)
+
+def scrape(url):
+    raw, final=get_page(url); soup=BeautifulSoup(raw,'html.parser')
+    def meta(*names):
+        for n in names:
+            x=soup.find('meta',attrs={'property':n}) or soup.find('meta',attrs={'name':n})
+            if x and x.get('content'): return x['content'].strip()
+        return ''
+    title=meta('og:title','twitter:title') or (soup.title.get_text(' ',strip=True) if soup.title else '')
+    title=re.sub(r'^\s*(?:BE\s*FORWARD\s*:\s*)','',title,flags=re.I).strip()
+    title=re.sub(r'\s*[|\-]\s*BE FORWARD.*$','',title,flags=re.I).strip()
+    txt=soup.get_text(' ',strip=True)
+    def pick(pattern):
+        m=re.search(pattern,txt,re.I); return m.group(1).strip() if m else ''
+    urls=extract_candidates(soup,final)
+    og=meta('og:image','twitter:image')
+    og=image_url(og,final)
+    # og:image is a fallback for the post maker only; never mix it into gallery list.
+    return {'title':title,'images':urls,'main_image':urls[0] if urls else og,
+      'mileage':pick(r'(?:Mileage|Odometer)\s*[:|]?\s*([\d,]+\s*km)'),
+      'engine':pick(r'(?:Engine size|Engine Size|Displacement)\s*[:|]?\s*([\d,]+\s*(?:cc|L))'),
+      'fuel':pick(r'Fuel\s*[:|]?\s*(Petrol|Diesel|Hybrid|Electric)'),
+      'drive':pick(r'(?:Drive|Drivetrain)\s*[:|]?\s*(2wheel drive|4wheel drive|2WD|4WD)'),
+      'steering':pick(r'Steering\s*[:|]?\s*(Right|Left)'), 'seats':pick(r'Seats\s*[:|]?\s*(\d+)'),
+      'doors':pick(r'Doors\s*[:|]?\s*(\d+)'), 'trans':pick(r'(?:Transmission|Trans\.)?\s*[:|]?\s*(Automatic|Manual|CVT)\b'),
+      'reg':pick(r'(?:Registration\s*Year/month|Registration Year/month)\s*[:|]?\s*(20\d{2}/\d{1,2})'),
+      'features':extract_features(soup)}
+
+@app.get('/')
+def index(): return render_template('index.html')
+
+@app.post('/api/fetch')
+def fetch():
+    try: return jsonify(scrape((request.json or {}).get('url','').strip()))
+    except Exception as e: return jsonify({'error':str(e)}),400
+
+@app.get('/api/image')
+def image_proxy():
+    try:
+        u=request.args.get('url',''); im=download_image(u)
+        im=crop_reference_strip(im)
+        return Response(jpeg_bytes(im,94),mimetype='image/jpeg',headers={'Cache-Control':'no-store'})
+    except Exception as e: return Response(str(e),status=400)
+
+@app.post('/api/reference-preview')
+def reference_preview():
+    try:
+        d=scrape((request.json or {}).get('url','').strip())
+        photos=[]; seen=set(); total=len(d['images'])
+        for u in d['images'][:100]:
+            if u in seen: continue
+            seen.add(u)
+            try:
+                im=download_image(u)
+                # Discard small controls, icons, badges and non-car UI graphics.
+                if im.width < 500 or im.height < 300: continue
+                clean=crop_reference_strip(im)
+                thumb=clean.copy(); thumb.thumbnail((520,390))
+                data='data:image/jpeg;base64,'+base64.b64encode(jpeg_bytes(thumb,82)).decode('ascii')
+                photos.append({'name':f'vehicle_{len(photos)+1:02d}.jpg','preview':data,'source':u,'width':im.width,'height':im.height})
+            except Exception: continue
+        if not photos:
+            raise ValueError('Is listing se actual gallery photos fetch nahi ho sakin. BeForward ne images block ki hain ya page ne gallery URLs expose nahi kiye.')
+        return jsonify({'photos':photos,'count':len(photos),'total_found':total})
+    except Exception as e: return jsonify({'error':str(e)}),400
+
+@app.post('/api/reference-download')
+def reference_download():
+    try:
+        urls=(request.json or {}).get('urls',[])
+        if not urls: raise ValueError('Pehle vehicle photos load karein.')
+        mem=BytesIO(); count=0
+        with zipfile.ZipFile(mem,'w',zipfile.ZIP_DEFLATED) as z:
+            for u in urls[:100]:
+                try:
+                    im=download_image(u)
+                    if im.width < 500 or im.height < 300: continue
+                    clean=crop_reference_strip(im)
+                    z.writestr(f'vehicle_{count+1:02d}_clean.jpg',jpeg_bytes(clean,95)); count+=1
+                except Exception: continue
+        if not count: raise ValueError('Koi valid vehicle photo process nahi hui.')
+        mem.seek(0)
+        return send_file(mem,mimetype='application/zip',as_attachment=True,download_name='vehicle_photos_reference_removed.zip')
+    except Exception as e: return jsonify({'error':str(e)}),400
+
+if __name__=='__main__': app.run(host='127.0.0.1',port=5000,debug=False)
